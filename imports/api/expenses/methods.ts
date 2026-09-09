@@ -6,71 +6,122 @@ import { ValidatedMethod } from "meteor/mdg:validated-method";
 import { expensesSchema } from "./expenses";
 import SimpleSchema from "simpl-schema";
 import { Random } from "meteor/random";
+import { roundCurrency, totalAmount } from "/imports/lib/money";
+
+export interface ExpenseInputItem {
+    shoppingListItemId?: string;
+    itemName: string;
+    quantity: number;
+    unitPrice: number;
+    category: string;
+    occurredAt?: Date;
+}
+
+export interface InsertExpenseInput {
+    idempotencyKey: string;
+    items: ExpenseInputItem[];
+}
+
+export interface UpdateExpenseChanges {
+  itemName?: string;
+  quantity?: number;
+  unitPrice?: number;
+  category?: string;
+  occurredAt?: Date;
+}
+
+export interface UpdateExpenseInput {
+  expenseId: string;
+  expectedUpdatedAt: Date;
+  changes: UpdateExpenseChanges;
+}
+
+export interface RemoveExpenseInput {
+  expenseId: string;
+}
 
 const baseItemSchema = expensesSchema.omit(
-    "userId", 
-    "createdAt", 
-    "updatedAt", 
-    "receiptId",
-);
+  'userId',
+  'receiptId',
+  'totalPrice',
+  'createdAt',
+  'updatedAt',
+  'deletedAt',
+  'idempotencyKey',
+).extend({
+  occurredAt: {
+    type: Date,
+    optional: true,
+  },
+});
 
 const insertSchema  = new SimpleSchema({
-        idempotencyKey: { type: String  },
+        idempotencyKey: { type: String, min : 4, max: 128 },
         items: { type: Array, minCount: 1 },
         'items.$' : { type: baseItemSchema }
 });
 
-const updatableFields = new SimpleSchema({     
-        itemName: { type: String, optional: true },
-        quantity: { type: Number, optional: true },
-        unitPrice: { type: Number, optional: true },
-        category: { type: String, optional: true }
-    });
-    
+const updatableFieldsSchema = new SimpleSchema({
+  itemName: { type: String, min: 1, max: 160, optional: true },
+  quantity: { type: SimpleSchema.Integer, min: 1, optional: true },
+  unitPrice: { type: Number, min: 0.01, optional: true },
+  category: { type: String, min: 1, max: 80, optional: true },
+  occurredAt: { type: Date, optional: true },
+});
+
 const updateSchema = new SimpleSchema({
-    expenseId: { type: String },
-    expectedUpdateAt: { type: Date },
-    changes: { type: updatableFields }
+  expenseId: { type: String, min: 1 },
+  expectedUpdatedAt: { type: Date },
+  changes: { type: updatableFieldsSchema },
 });
 
 const removeSchema = new SimpleSchema({
-    expenseId: { type: String }
+  expenseId: { type: String, min: 1 },
 });
 
 export const InsertExpenses = new ValidatedMethod({
     name: 'expenses.insert',
     validate: insertSchema.validator(),
 
-    async run({ idempotencyKey, items }) {
+    async run({ idempotencyKey, items }: InsertExpenseInput) {
         
-        if (!this.userId) throw new Meteor.Error("not-authorized");
+        if (!this.userId) throw new Meteor.Error('not-authorized', 'You must be logged in to enter expenses.');
         
-        const expense = await ExpensesCollection.findOneAsync({
+        const existing = await ExpensesCollection.findOneAsync({
             userId: this.userId, 
-            idempotencyKey
+            idempotencyKey,
+            deletedAt: null,
         });
-        if (expense) {
-            return { success: true, receiptId: expense.receiptId, replayed: true };
+
+        if (existing) {
+            return { success: true, receiptId: existing.receiptId, replayed: true };
         }
 
         const receiptId = Random.id();
         const now = new Date();
 
-        const docs = items.map((item: any) => ({
-            _id: Random.id(),
-            userId: this.userId,
-            receiptId,
-            shoppingListItemId: item.shoppingListItemId || null,
-            idempotencyKey,
-            itemName: item.itemName,
-            quantity: item.quantity,
-            unitPrice: item.unitPrice,
-            totalPrice: item.unitPrice * item.quantity,
-            category: item.category,
-            deletedAt: null,
-            createdAt: now,
-            updatedAt: now,
-        }));
+        const docs = items.map((item: any) => {
+            const unitPrice = roundCurrency(item.unitPrice);
+            const quantity = item.quantity;
+            const totalPrice = totalAmount(unitPrice, quantity);
+
+            return {
+                _id: Random.id(),
+                userId: this.userId as string,
+                receiptId,
+                shoppingListItemId: item.shoppingListItemId ?? null,
+                idempotencyKey,
+                itemName: item.itemName.trim(),
+                quantity,
+                unitPrice,
+                totalPrice,
+                category: item.category.trim(),
+                occurredAt: item.occurredAt ?? now,
+                createdAt: now,
+                updatedAt: now,
+                deletedAt: null,
+            }
+        });
 
         if (Meteor.isServer){
 
@@ -94,70 +145,66 @@ export const InsertExpenses = new ValidatedMethod({
     }
 });
 
-if (Meteor.isServer) {  
-    DDPRateLimiter.addRule(
-        { type: 'method', name: 'expenses.insert', userId: () => true },
-        5,
-        10_000
-    )
-}
+export const updateExpense = new ValidatedMethod({
+  name: 'expenses.update',
+  validate: updateSchema.validator(),
 
-    export const updateExpenses = new ValidatedMethod({
-    name: "expenses.update",
-    validate: updateSchema.validator(),
-    async run({ expenseId, expectedUpdatedAt, changes }) {
-        
-        if (!this.userId) throw new Meteor.Error("not-authorized");
-
-        const expense = await ExpensesCollection.findOneAsync({
-            _id: expenseId,
-            userId: this.userId,
-            deletedAt: null,
-        });
-
-        if (!expense) {
-            throw new Meteor.Error("not-found", "Expense not found or already removed");
-        }
-        if(expense.updatedAt.getTime() !== expectedUpdatedAt.getTime()) {
-            throw new Meteor.Error(
-                "conflict",
-                "This expense was modified elsewhere. Refresh and try again."
-            );
-        }
-        const unitPrice = changes.unitPrice ?? expense.unitPrice;
-        const quantity = changes.quantity ?? expense.quantity;
-
-        const expenseItem = await ExpensesCollection.updateAsync(
-            {_id: expenseId, userId: this.userId}, 
-            { $set: {
-                ...changes,
-                totalPrice: unitPrice * quantity, 
-                updatedAt: new Date(),
-                }
-        });
-
-        if (expenseItem === 0) {
-            throw new Meteor.Error("not-found","Expense record not found")
-        }
-        return { success: true };
+  async run({ expenseId, expectedUpdatedAt, changes }: UpdateExpenseInput) {
+    if (!this.userId) {
+      throw new Meteor.Error('not-authorized', 'You must be logged in to update expenses.');
     }
-});
 
-if (Meteor.isServer) {
-    DDPRateLimiter.addRule(
-      { type: "method", name: "expenses.update", userId: () => true },
-      10,
-      10_000
+    const expense = await ExpensesCollection.findOneAsync({
+      _id: expenseId,
+      userId: this.userId,
+      deletedAt: null,
+    });
+
+    if (!expense) {
+      throw new Meteor.Error('not-found', 'Expense not found or already removed.');
+    }
+
+    if (expense.updatedAt.getTime() !== expectedUpdatedAt.getTime()) {
+      throw new Meteor.Error(
+        'conflict',
+        'This expense was modified elsewhere. Refresh and try again.'
+      );
+    }
+
+    const nextUnitPrice =
+      changes.unitPrice !== undefined ? roundCurrency(changes.unitPrice) : expense.unitPrice;
+    const nextQuantity = changes.quantity ?? expense.quantity;
+    const nextTotalPrice = totalAmount(nextUnitPrice, nextQuantity);
+
+    const normalizedChanges: Record<string, unknown> = {
+      ...changes,
+      ...(changes.itemName !== undefined ? { itemName: changes.itemName.trim() } : {}),
+      ...(changes.category !== undefined ? { category: changes.category.trim() } : {}),
+      unitPrice: nextUnitPrice,
+      totalPrice: nextTotalPrice,
+      updatedAt: new Date(),
+    };
+
+    const updatedCount = await ExpensesCollection.updateAsync(
+      { _id: expenseId, userId: this.userId, deletedAt: null },
+      { $set: normalizedChanges }
     );
-}
+
+    if (updatedCount === 0) {
+      throw new Meteor.Error('not-found', 'Expense record could not be updated.');
+    }
+
+    return { success: true };
+  },
+});
 
 export const removeExpenses = new ValidatedMethod({
     name: "expenses.remove",
     validate: removeSchema.validator(),
 
-   async run(expenseId) {
+   async run({expenseId}: RemoveExpenseInput) {
 
-    if (!this.userId) throw new Meteor.Error("not-authorized", "You are not allow to perform such operation");
+    if (!this.userId) throw new Meteor.Error("not-authorized", "You must be logged in to remove expenses.");
 
     const expense = await ExpensesCollection.findOneAsync({ _id: expenseId, userId: this.userId});
 
@@ -166,20 +213,35 @@ export const removeExpenses = new ValidatedMethod({
     }
 
     if(expense.deletedAt) {
-        return { success: true, alreadyRemoved: true }
+        return { success: true, alreadyRemoved: true };
     }
+    const now = new Date();
     await ExpensesCollection.updateAsync(
         {_id: expenseId, userId: this.userId},
-        { $set: { deletedAt: new Date(), updatedAt: new Date() }}
+        { $set: { deletedAt: now, updatedAt: now }}
     );
     return { success: true, alreadyRemoved: false };
    }
 });
  
+if (Meteor.isServer) {  
+    DDPRateLimiter.addRule(
+        { type: 'method', name: 'expenses.insert', userId: () => true },
+        10,
+        10_000
+    )
+}
+if (Meteor.isServer) {
+    DDPRateLimiter.addRule(
+      { type: "method", name: "expenses.update", userId: () => true },
+      15,
+      10_000
+    );
+}
 if (Meteor.isServer) {
     DDPRateLimiter.addRule(
       { type: "method", name: "expenses.remove", userId: () => true },
-      10,
+      15,
       10_000
     );
 }
