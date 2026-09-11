@@ -1,82 +1,213 @@
-import { Meteor } from "meteor/meteor";
+import { Meteor } from 'meteor/meteor';
+import { DDPRateLimiter } from 'meteor/ddp-rate-limiter';
 import { ValidatedMethod } from 'meteor/mdg:validated-method';
-import { IncomeCollection, incomeSchema } from "./Incomes";
-import SimpleSchema from "simpl-schema";
+import SimpleSchema from 'simpl-schema';
+import { IncomeCollection, MeteorIdRegEx } from './Incomes';
+import { roundCurrency } from '../../lib/money';
 
-const insertIncomeSchema = incomeSchema.omit('userId','createdAt', 'updatedAt');
+export type IncomeSource = 'salary' | 'freelance' | 'gift' | 'parent' | 'other';
+
+export interface IncomeInputItem {
+  accountId?: string;
+  amount: number;
+  occurredAt: Date;
+  source: IncomeSource;
+  description?: string;
+  isRecurring: boolean;
+}
+
+export interface InsertIncomeInput {
+  idempotencyKey: string;
+  item: IncomeInputItem;
+}
+
+export interface UpdateIncomeChanges {
+  accountId?: string;
+  amount?: number;
+  occurredAt?: Date;
+  source?: IncomeSource;
+  description?: string;
+  isRecurring?: boolean;
+}
+
+export interface UpdateIncomeInput {
+  idempotencyKey: string;
+  incomeId: string;
+  changes: UpdateIncomeChanges;
+}
+
+export interface RemoveIncomeInput {
+  incomeId: string;
+}
+
+const incomeItemSchema = new SimpleSchema({
+  accountId: { type: String, regEx: MeteorIdRegEx, optional: true },
+  amount: { type: Number, min: 0.01 },
+  occurredAt: { type: Date },
+  source: {
+    type: String,
+    allowedValues: ['salary', 'freelance', 'gift', 'parent', 'other'],
+    max: 100,
+  },
+  description: { type: String, max: 500, optional: true },
+  isRecurring: { type: Boolean },
+});
+
+const insertIncomeSchema = new SimpleSchema({
+  idempotencyKey: { type: String, min: 4, max: 128 },
+  item: { type: incomeItemSchema },
+});
+
+const updatableIncomeFieldsSchema = new SimpleSchema({
+  accountId: { type: String, regEx: MeteorIdRegEx, optional: true },
+  amount: { type: Number, min: 0.01, optional: true },
+  occurredAt: { type: Date, optional: true },
+  source: {
+    type: String,
+    allowedValues: ['salary', 'freelance', 'gift', 'parent', 'other'],
+    max: 100,
+    optional: true,
+  },
+  description: { type: String, max: 500, optional: true },
+  isRecurring: { type: Boolean, optional: true },
+});
+
+const updateIncomeSchema = new SimpleSchema({
+  idempotencyKey: { type: String, min: 4, max: 128 },
+  incomeId: { type: String, min: 1 },
+  changes: { type: updatableIncomeFieldsSchema },
+});
+
+const removeIncomeSchema = new SimpleSchema({
+  incomeId: { type: String, min: 1 },
+});
 
 export const insertIncome = new ValidatedMethod({
-    name: 'income.insert',
-    validate: insertIncomeSchema.validator(),
-    async run({ amount, source, date, description, account_id, is_recurring= false}) {
+  name: 'income.insert',
+  validate: insertIncomeSchema.validator(),
 
-        if (!this.userId) throw new Meteor.Error('not-authorized');
+  async run({ idempotencyKey, item }: InsertIncomeInput) {
+    if (!this.userId) {
+      throw new Meteor.Error('not-authorized', 'You must be logged in to enter income.');
+    }
 
-        return IncomeCollection.insertAsync({
-            userId: this.userId,
-            amount,
-            date,
-            source,
-            account_id,
-            is_recurring,
-            description,
-            createdAt: new Date(),
+    const existing = await IncomeCollection.findOneAsync({
+      userId: this.userId,
+      idempotencyKey,
+      deletedAt: null,
+    });
 
-        });
-        
-    },
+    if (existing) {
+      return { success: true, replayed: true, insertedId: existing._id };
+    }
+
+    const now = new Date();
+    const insertedId = await IncomeCollection.insertAsync({
+      userId: this.userId,
+      idempotencyKey,
+      accountId: item.accountId ?? this.userId,
+      amount: roundCurrency(item.amount),
+      occurredAt: item.occurredAt,
+      source: item.source,
+      description: item.description?.trim() || undefined,
+      isRecurring: item.isRecurring,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+    });
+
+    return { success: true, replayed: false, insertedId };
+  },
 });
 
-const updateIncomeSchema = incomeSchema
-.omit('userId','createdAt', 'updatedAt')
-.extend({
-    incomeId: { type: String },
-});
 export const updateIncome = new ValidatedMethod({
-    name: 'income.update',
-    validate: updateIncomeSchema.validator(),
-    async run({incomeId, amount, source, date, description, account_id, }) {
+  name: 'income.update',
+  validate: updateIncomeSchema.validator(),
 
-        if(!this.userId) throw new Meteor.Error("not-authorized");
+  async run({ idempotencyKey, incomeId, changes }: UpdateIncomeInput) {
+    if (!this.userId) {
+      throw new Meteor.Error('not-authorized', 'You must be logged in to update income.');
+    }
 
-        const existing = IncomeCollection.findOne(incomeId);
-        if (!existing) {
-        throw new Meteor.Error('not-found', 'Income entry not found.');
-        }
-        if (existing.userId !== this.userId) {
-        throw new Meteor.Error('not-authorized', 'You cannot edit this income entry.');
-        }
+    const existing = await IncomeCollection.findOneAsync({
+      _id: incomeId,
+      userId: this.userId,
+      deletedAt: null,
+    });
 
-        return IncomeCollection.updateAsync('incomeId',{
-           $set: {   
-                amount,
-                source,
-                date,
-                description,
-                account_id,
-                updatedAt: new Date(),
-                userId: this.userId
-            }
-        })
-    },
+    if (!existing) {
+      throw new Meteor.Error('not-found', 'Income entry not found.');
+    }
+
+    const normalizedChanges: Record<string, unknown> = {
+      ...changes,
+      ...(changes.amount !== undefined ? { amount: roundCurrency(changes.amount) } : {}),
+      ...(changes.description !== undefined
+        ? { description: changes.description.trim() || undefined }
+        : {}),
+      idempotencyKey,
+      updatedAt: new Date(),
+    };
+
+    const updatedCount = await IncomeCollection.updateAsync(
+      { _id: incomeId, userId: this.userId, deletedAt: null },
+      { $set: normalizedChanges }
+    );
+
+    if (updatedCount === 0) {
+      throw new Meteor.Error('not-found', 'Income record could not be updated.');
+    }
+
+    return { success: true };
+  },
 });
-
 
 export const removeIncome = new ValidatedMethod({
-    name: 'income.remove',
-    validate: new SimpleSchema({
-        incomeId: {type: String},
-    }).validator(),
-    async run({incomeId}) {
+  name: 'income.remove',
+  validate: removeIncomeSchema.validator(),
 
-        if(!this.userId) {
-            throw new Meteor.Error("not-authorized", "You must be logged-in before operation allowed");
-        }
-
-        const existingRecord = IncomeCollection.findOne(incomeId);
-
-        if(!existingRecord) throw new Meteor.Error("not-found", "income record not found");
-
-        return IncomeCollection.remove(incomeId);
+  async run({ incomeId }: RemoveIncomeInput) {
+    if (!this.userId) {
+      throw new Meteor.Error('not-authorized', 'You must be logged in before performing this action.');
     }
-})
+
+    const existingRecord = await IncomeCollection.findOneAsync({
+      _id: incomeId,
+      userId: this.userId,
+    });
+
+    if (!existingRecord) {
+      throw new Meteor.Error('not-found', 'Income record not found.');
+    }
+
+    if (existingRecord.deletedAt) {
+      return { success: true, alreadyRemoved: true };
+    }
+
+    const now = new Date();
+    await IncomeCollection.updateAsync(
+      { _id: incomeId, userId: this.userId },
+      { $set: { deletedAt: now, updatedAt: now } }
+    );
+
+    return { success: true, alreadyRemoved: false };
+  },
+});
+
+if (Meteor.isServer) {
+  DDPRateLimiter.addRule(
+    { type: 'method', name: 'income.insert', userId: () => true },
+    10,
+    10_000
+  );
+  DDPRateLimiter.addRule(
+    { type: 'method', name: 'income.update', userId: () => true },
+    15,
+    10_000
+  );
+  DDPRateLimiter.addRule(
+    { type: 'method', name: 'income.remove', userId: () => true },
+    15,
+    10_000
+  );
+}
