@@ -11,7 +11,7 @@ export interface IncomeDoc {
   amount: number;
   source: IncomeSource;
   description?: string;
-  accountId?: string;
+  accountType?: string;
   occurredAt: Date;
   isRecurring: boolean;
   createdAt: Date;
@@ -37,9 +37,9 @@ export const incomeSchema = new SimpleSchema({
     type: Number,
     min: 0.01,
   },
-  accountId: {
+  accountType: {
     type: String,
-    regEx: MeteorIdRegEx,
+    allowedValues: ['bank-account','mtn-momo','telecel-cash'],
     optional: true,
   },
   source: {
