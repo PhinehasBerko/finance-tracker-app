@@ -3,21 +3,22 @@ import { insertIncome } from '/imports/api/income/methods';
 import Button from './Button';
 
 type Source = 'salary' | 'parent' | 'freelance' | 'gift' | 'other';
-
+type AccountType = 'bank-account' | 'mtn-momo' | 'telecel-cash';
 interface FormState {
   idempotencyKey: string,
   amount: string;       // string so the input stays controlled without NaN on empty
   source: Source | '';
   description: string;
-  date: string;         // HTML date inputs always work with "YYYY-MM-DD" strings
-  account_id: string;
-  is_recurring: boolean;
+  occurredAt: string;  
+  accountType: AccountType | '';
+  isRecurring: boolean;
 }
 
 interface FormErrors {
   amount?: string;
   source?: string;
-  date?: string;
+  occurredAt?: string;
+  accountType?: string;
 }
  
 const SOURCES: { value: Source; label: string; icon: string }[] = [
@@ -44,8 +45,11 @@ const validate = (form: FormState): FormErrors => {
   if (!form.source) {
     errors.source = 'Select an income source.';
   }
-  if (!form.date) {
-    errors.date = 'Select a date.';
+  if (!form.occurredAt) {
+    errors.occurredAt = 'Select a date.';
+  }
+  if(!form.accountType) {
+    errors.accountType = 'Select account type'
   }
 
   return errors;
@@ -56,7 +60,7 @@ interface IncomeProps {
   onSuccess?: (newId: string) => void;  // e.g. navigate back to dashboard
   onCancel?: () => void;
 }
-const idempotencyKey = crypto.randomUUID();
+
 
 const Income = ({ onSuccess, onCancel }: IncomeProps) => {
 
@@ -65,9 +69,9 @@ const Income = ({ onSuccess, onCancel }: IncomeProps) => {
     amount: '',
     source: '',
     description: '',
-    date: today(),
-    account_id: 'main_wallet',
-    is_recurring: false,
+    occurredAt: today(),
+    accountType: '',
+    isRecurring: false,
   });
 
   const [errors, setErrors] = useState<FormErrors>({});
@@ -88,6 +92,8 @@ const Income = ({ onSuccess, onCancel }: IncomeProps) => {
     e.preventDefault();
     setServerError(null);
 
+    const idempotencyKey = crypto.randomUUID();
+    
     const validationErrors = validate(form);
     if (Object.keys(validationErrors).length > 0) {
       setErrors(validationErrors);
@@ -102,11 +108,12 @@ const Income = ({ onSuccess, onCancel }: IncomeProps) => {
         amount: parseFloat(form.amount),
         source: form.source as Source,
         description: form.description.trim() || undefined,
-        date: new Date(form.date),   // convert string → Date for the method
-        account_id: form.account_id,
-        is_recurring: form.is_recurring,
+        occurredAt: new Date(form.occurredAt), 
+        accountType: form.accountType as AccountType,
+        isRecurring: form.isRecurring,
       });
-
+      
+      console.log("newId: ",newId)
       onSuccess?.(newId as any);
     } catch (err: any) {
         console.log('Full error:', err);          // add this line
@@ -115,8 +122,6 @@ const Income = ({ onSuccess, onCancel }: IncomeProps) => {
       setLoading(false);
     }
   };
-
-  // Render 
 
   return (
     <form
@@ -232,10 +237,10 @@ const Income = ({ onSuccess, onCancel }: IncomeProps) => {
           <input
             type="date"
             id="date"
-            value={form.date}
-            onChange={e => setField('date', e.target.value)}
-            aria-describedby={errors.date ? 'date-error' : undefined}
-            aria-invalid={!!errors.date}
+            value={form.occurredAt}
+            onChange={e => setField('occurredAt', e.target.value)}
+            aria-describedby={errors.occurredAt ? 'date-error' : undefined}
+            aria-invalid={!!errors.occurredAt}
             className="
               bg-transparent border border-gray-300 rounded-xl px-3 py-2
               text-sm text-gray-600
@@ -243,9 +248,9 @@ const Income = ({ onSuccess, onCancel }: IncomeProps) => {
               [color-scheme:schema-dark]
             "
           />
-          {errors.date && (
+          {errors.occurredAt && (
             <p id="date-error" role="alert" className="text-red-400 text-xs">
-              {errors.date}
+              {errors.occurredAt}
             </p>
           )}
         </div>
@@ -257,15 +262,15 @@ const Income = ({ onSuccess, onCancel }: IncomeProps) => {
           </label>
           <select
             id="account"
-            value={form.account_id}
-            onChange={e => setField('account_id', e.target.value)}
+            value={form.accountType}
+            onChange={(e)=> setField('accountType',e.target.value as AccountType)}
             className="
               bg-gray-400 border border-gray-300 rounded-xl px-3 py-2
               text-sm text-white font-bold
               focus:outline-none focus:border-gray-500 transition-colors
             "
           >
-            <option value="bank_accont">Bank Account</option>
+            <option value="bank-account">Bank Account</option>
             <option value="mtn-momo">Mtn Momo</option>
             <option value="telecel-cash">Telecel Cash</option>
             
@@ -278,8 +283,8 @@ const Income = ({ onSuccess, onCancel }: IncomeProps) => {
           <input
             type="checkbox"
             id="recurring_monthly"
-            checked={form.is_recurring}
-            onChange={e => setField('is_recurring', e.target.checked)}
+            checked={form.isRecurring}
+            onChange={e => setField('isRecurring', e.target.checked)}
             className="h-6 w-6 accent-gray-400"
           />
           <span className="text-sm text-gray-600">Recurring monthly</span>
